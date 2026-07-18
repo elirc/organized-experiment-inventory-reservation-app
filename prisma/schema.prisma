@@ -1,0 +1,161 @@
+// This schema models a single-store inventory app with explicit holds, releases,
+// completions, alerts, and audit history. Route handlers call service-layer files
+// in src/services/*, which call repositories in src/repositories/*, which in turn
+// query these models through Prisma Client. A junior engineer often gets the hold
+// lifecycle wrong by mutating product stock without recording a reservation state.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  OWNER
+  MANAGER
+  CLERK
+}
+
+enum ReservationStatus {
+  ACTIVE
+  RELEASED
+  COMPLETED
+  EXPIRED
+}
+
+enum AlertStatus {
+  OPEN
+  RESOLVED
+}
+
+enum AuditAction {
+  LOGIN
+  PRODUCT_CREATED
+  PRODUCT_ADJUSTED
+  RESERVATION_CREATED
+  RESERVATION_RELEASED
+  RESERVATION_COMPLETED
+  ALERT_OPENED
+  ALERT_RESOLVED
+  ALERT_RECONCILED
+}
+
+model User {
+  id           String                 @id @default(cuid())
+  email        String                 @unique
+  name         String
+  role         UserRole
+  passwordHash String
+  isActive     Boolean                @default(true)
+  sessions     Session[]
+  reservations InventoryReservation[] @relation("ReservationCreator")
+  released     InventoryReservation[] @relation("ReservationReleaser")
+  completed    InventoryReservation[] @relation("ReservationCompleter")
+  audits       AuditLog[]
+  createdAt    DateTime               @default(now())
+  updatedAt    DateTime               @updatedAt
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+}
+
+model Product {
+  id               String            @id @default(cuid())
+  sku              String            @unique
+  name             String
+  description      String?
+  onHandQuantity   Int
+  // ⚠️ SENIOR NOTE: This counter is intentionally stored alongside
+  // reservedQuantity; any future write path that changes stock must reason
+  // about both fields together or availability will silently drift.
+  reservedQuantity Int               @default(0)
+  reorderPoint     Int
+  isActive         Boolean           @default(true)
+  reservationLines ReservationLine[]
+  alerts           InventoryAlert[]
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  @@index([isActive, updatedAt])
+}
+
+model InventoryReservation {
+  id                String             @id @default(cuid())
+  code              String             @unique
+  customerName      String
+  customerEmail     String?
+  notes             String?
+  status            ReservationStatus
+  expiresAt         DateTime
+  createdByUserId   String
+  releasedByUserId  String?
+  completedByUserId String?
+  releasedAt        DateTime?
+  completedAt       DateTime?
+  lines             ReservationLine[]
+  createdBy         User               @relation("ReservationCreator", fields: [createdByUserId], references: [id])
+  releasedBy        User?              @relation("ReservationReleaser", fields: [releasedByUserId], references: [id])
+  completedBy       User?              @relation("ReservationCompleter", fields: [completedByUserId], references: [id])
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  @@index([status, expiresAt])
+  @@index([createdByUserId, createdAt])
+}
+
+model ReservationLine {
+  id                 String               @id @default(cuid())
+  reservationId      String
+  productId          String
+  quantity           Int
+  productSnapshotSku String
+  productSnapshotName String
+  reservation        InventoryReservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  product            Product              @relation(fields: [productId], references: [id])
+
+  @@unique([reservationId, productId])
+  @@index([productId])
+}
+
+model InventoryAlert {
+  id          String      @id @default(cuid())
+  productId   String
+  status      AlertStatus
+  message     String
+  openedAt    DateTime?
+  resolvedAt  DateTime?
+  lastSeenAt  DateTime
+  product     Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  @@unique([productId])
+  @@index([status, updatedAt])
+}
+
+model AuditLog {
+  id           String      @id @default(cuid())
+  actorUserId   String?
+  action       AuditAction
+  entityType   String
+  entityId     String
+  summary      String
+  metadataJson String?
+  createdAt    DateTime    @default(now())
+  actorUser    User?       @relation(fields: [actorUserId], references: [id])
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorUserId, createdAt])
+}
