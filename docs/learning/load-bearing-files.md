@@ -9,7 +9,8 @@
 
 ## `src/lib/http/request-context.ts`
 - What it does: Verifies the signed-in actor and enforces route-level permissions.
-- What calls it: `app/api/inventory/products/route.ts`, `app/api/inventory/products/[productId]/route.ts`, `app/api/reservations/route.ts`, `app/api/reservations/[reservationId]/release/route.ts`, `app/api/reservations/[reservationId]/complete/route.ts`, `app/api/alerts/route.ts`, and `app/api/alerts/reconcile/route.ts`.
+- What calls it: `app/api/inventory/products/route.ts`, `app/api/inventory/products/[productId]/route.ts`, `app/api/reservations/route.ts`, `app/api/reservations/[reservationId]/route.ts` (missing from earlier versions of this list; it calls `buildRequestContext("viewReservation")` at `:16`), `app/api/reservations/[reservationId]/release/route.ts`, `app/api/reservations/[reservationId]/complete/route.ts`, `app/api/alerts/route.ts`, and `app/api/alerts/reconcile/route.ts`. Together these files make 10 call sites.
+- Line anchors: `buildRequestContext()` is `src/lib/http/request-context.ts:16-26`; the permission check is `:21-23`.
 - What it calls: `src/lib/auth/session.ts` and `src/lib/permissions/roles.ts`.
 - What would break or become insecure if this file were wrong: Protected routes would devolve into ad hoc checks, and role escalation bugs would spread fast.
 - What a junior engineer would likely miswrite here: They would perform permission checks after reading or mutating domain data.
@@ -55,3 +56,31 @@
 - What it calls: `src/hooks/useReservations.ts`, `src/hooks/useProducts.ts`, and `src/hooks/useCurrentUser.ts`.
 - What would break or become insecure if this file were wrong: The operator could be offered actions their role cannot actually execute, causing noisy failures and confusing UX.
 - What a junior engineer would likely miswrite here: They would duplicate permission logic in JSX and let it drift from the server checks.
+- **Correction:** This file already does that. `canManageLifecycle` is computed from role strings at `src/components/inventory/reservation-panel.tsx:43` instead of from `hasPermission(user.role, "manageReservationLifecycle")`. It matches the server today, but nothing keeps the two in sync.
+
+## `src/lib/http/route-helpers.ts`
+- What it does: `parseJsonBody()` (`:30-45`) turns bad JSON and Zod failures into `ValidationBoundaryError` (422). `withRouteHandler()` (`:47-61`) turns every `AppError` into JSON and everything else into `500 INTERNAL_ERROR`.
+- What calls it: every route under `app/api` except `auth/login`, which imports `jsonOk`, `jsonError`, and `parseJsonBody` and writes its own try/catch (`app/api/auth/login/route.ts:14-38`).
+- What it calls: `src/lib/http/errors.ts`, `zod`, `next/server`.
+- What would break or become insecure if this file were wrong: error responses could leak internal messages, or every client would need its own error parsing. Today the opposite trade-off applies: Prisma errors, including SERIALIZABLE conflicts (`P2034`) and unique violations (`P2002`), become an opaque 500 and are not logged.
+- What a junior engineer would likely miswrite here: `return jsonError(error as AppError)` for every error, which would send raw Prisma messages to the client.
+
+## `src/repositories/productRepository.ts`
+- What it does: product reads, writes, and the two counter helpers `adjustReservedQuantity()` (`:61-72`) and `adjustOnHandAndReserved()` (`:73-85`), both built on atomic `increment` and `decrement`.
+- What calls it: `inventoryService`, `reservationService`, `alertService`.
+- What it calls: Prisma, through `getClient(client)` (`:17-19`).
+- What would break or become insecure if this file were wrong: if the helpers switched to read-modify-write (`reservedQuantity: product.reservedQuantity + delta`), concurrent holds at READ COMMITTED would lose updates. The atomic form is what keeps the counter arithmetic correct.
+- What a junior engineer would likely miswrite here: forgetting to pass `client` to a new method, so it silently runs outside the caller's transaction, because `getClient()` falls back to the global `prisma`.
+
+## `src/services/alertService.ts`
+- What it does: `listAlerts()` (`:19-39`) and the reconcile sweep `reconcileAlerts()` (`:40-71`).
+- What calls it: `app/api/alerts/route.ts:15` and `app/api/alerts/reconcile/route.ts:17`.
+- What it calls: `productRepository.list()`, `syncLowStockAlertForProduct()`, `auditLogRepository.create()`.
+- What would break or become insecure if this file were wrong: the only repair path for alert drift would be gone.
+- What a junior engineer would likely miswrite here: they would assume the transaction makes the sweep snapshot-consistent. It is opened without `isolationLevel` (`:41-65`), so it runs at PostgreSQL's READ COMMITTED default. The senior note at `:43-44` overstates what it guarantees.
+
+## `prisma/seed.ts`
+- What it does: upserts 3 users, 2 products, 1 active reservation, and 1 `OPEN` alert.
+- What calls it: `npm run prisma:seed`, via `package.json:16-18` (`tsx prisma/seed.ts`).
+- What would break if this file were wrong: every manual test starts from its state. Today the beans alert it seeds is inconsistent with the alert rule (available 14 > reorder point 8). Note also that the `upsert ... update: {}` pattern means re-seeding does not reset counters on existing rows. Only the alert upsert has a non-empty `update` (`:97-102`).
+- What a junior engineer would likely miswrite here: writing `reservedQuantity` that does not match the sum of the active reservation lines. This seed gets that part right: 4 reserved and one line of 4.

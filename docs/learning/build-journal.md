@@ -204,3 +204,61 @@ Junior/mid/senior differences:
   - `tests/reservation-service-transition.test.ts`: verify invalid lifecycle transitions stop before counter updates.
   - `docs/learning/flow-traces.md`: verify every function name and file path matches the real code.
 - Strong reviewer would flag: Tests that only prove happy paths while missing the security and integrity boundaries.
+
+---
+
+## Post-build review: which journal claims hold up
+
+This section was added during a documentation review. It checks each decision in the journal against the code as it stands. Line numbers were checked against the current source.
+
+| Journal claim | Verdict | Evidence |
+|---|---|---|
+| Stage 4: "Centralize permission checks before services" | holds for the API | 10 of 10 non-auth handlers call `buildRequestContext()` before parsing the body (`docs/architecture/auth-and-permissions.md`, route table) |
+| Stage 4: "scope clerk reservation reads inside the repository" | holds | `reservationRepository.ts:33`, `:42` |
+| Stage 5: "Parse every mutating request body before the service layer" | holds | every POST and PATCH calls `parseJsonBody()`; path params are not validated (`cuidSchema` in `common.ts:3` is unused) |
+| Stage 7: "Block any product patch that would set `onHandQuantity` below `reservedQuantity`" | holds, but is narrower than it sounds | `inventoryService.ts:67-77` blocks the value, but not a stale absolute write that undoes a concurrent completion (`product-panel.tsx:96`) |
+| Stage 8: "serializable transactions around reservation state transitions" | holds | `reservationService.ts:182-184`, `:242-244`, `:308-310`; confirmed for release and complete by the harness |
+| Stage 10: reconcile as a first-class, permissioned route | holds | `app/api/alerts/reconcile/route.ts:15` |
+| Slice 2 reviewer focus: "the reconcile job uses one transaction" | true, but incomplete | the transaction has default isolation (`alertService.ts:41-65`, no options) |
+| Slice 1: "A missing future note about real password hashing" | note present | `authService.ts:24-25` |
+| Slice 5: "verify invalid lifecycle transitions stop before counter updates" | not directly testable with the existing test | the mock reservation has `lines: []` (`tests/reservation-service-transition.test.ts:47`) |
+| Major decision "Counter drift is possible if transactions are weak" | accurate, with one unguarded path | every service path is transactional; the seed and manual SQL are not, and nothing recomputes counters |
+
+## Decisions the journal does not record
+
+These are visible in the code but were never written up as decisions. A reviewer should ask about each.
+
+### Undecided: what happens when a reservation expires
+`expiresAt` is required and validated at creation (`reservationSchemas.ts:19`, `:36-44`). `EXPIRED` exists in the enum (`schema.prisma:26`). No code acts on either.
+
+Options:
+1. A scheduled sweep that releases expired holds, using the same counter logic as `releaseReservation()`.
+2. Lazy expiry: treat `expiresAt < now` as expired when reading or acting on a hold.
+3. Make `expiresAt` informational and say so.
+
+Today the code is effectively doing option 3 without saying so.
+
+### Undecided: how serialization failures reach the user
+Every SERIALIZABLE transaction can abort under contention. The current answer, an opaque 500 with no log (`route-helpers.ts:59`), is a default rather than a decision.
+
+Options:
+1. Retry inside the service, bounded at around 3 attempts.
+2. Map `P2034` to 409 with a "retry" message.
+3. Switch the counter writes to conditional `updateMany` and drop to READ COMMITTED.
+
+### Undecided: absolute versus relative stock edits
+The UI sends absolute `onHandQuantity` (`product-panel.tsx:96`), and `updateProduct()` accepts it. A "receive N units" endpoint that uses `increment` would remove the stale-cache overwrite described in `docs/learning/flow-traces.md`.
+
+### Undecided: session revocation
+No logout endpoint exists, even though `sessionRepository.deleteByToken()` is ready (`sessionRepository.ts:36-42`).
+
+## What a reviewer at each level would catch in this codebase
+
+- **Junior:** the plaintext password comparison (`authService.ts:26`), which the code already flags.
+- **Mid-level:** the client-side role checks that duplicate `roles.ts` (`reservation-panel.tsx:43`, `product-panel.tsx:29`), the unused `canViewAllReservations()`, and the unused `deleteByToken()`.
+- **Senior:**
+  - the double-release and oversell protection depends entirely on the isolation level, because the status write is unconditional (`reservationRepository.ts:86-90`);
+  - conflicts surface as 500;
+  - reconcile runs at READ COMMITTED despite its comment;
+  - expiry is unimplemented while the schema implies it exists;
+  - the visibility test mocks away the very filter it claims to protect.
